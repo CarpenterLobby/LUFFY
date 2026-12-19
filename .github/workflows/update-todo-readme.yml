@@ -1,0 +1,272 @@
+name: Update TODO README
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only print the planned README diff
+        required: false
+        default: true
+        type: boolean
+      cleanup_branch:
+        description: Delete this temporary branch after the run
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  update-todo-readme:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Fetch main baseline
+        run: git fetch origin main:refs/remotes/origin/main --depth=1 || true
+
+      - name: Synchronize TODO section
+        id: sync
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python - <<'PY'
+          import difflib
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          ROOT = Path.cwd()
+          README = ROOT / "README.md"
+          SECTION_TITLE = "### 📝 Complete TODO List"
+          ENTRY_RE = re.compile(
+              r"^- \[ \] \*\*(?P<path>.+?):(?P<line>\d+)\*\* - (?P<text>.*?)\s*$"
+          )
+          TODO_RE = re.compile(r"\bTODO\b\s*:?\s*(.*)", re.IGNORECASE)
+
+          def git(args, check=True, text=True):
+              return subprocess.run(
+                  ["git"] + args,
+                  cwd=ROOT,
+                  check=check,
+                  text=text,
+                  capture_output=True,
+              ).stdout
+
+          def extract_todos(content):
+              records = []
+              for line_number, raw_line in enumerate(content.splitlines(), 1):
+                  hash_pos = raw_line.find("#")
+                  if hash_pos < 0:
+                      continue
+                  comment = raw_line[hash_pos + 1:]
+                  match = TODO_RE.search(comment)
+                  if not match:
+                      continue
+                  message = re.sub(r"\s+", " ", match.group(1)).strip()
+                  records.append({"line": line_number, "text": message})
+              return records
+
+          def git_show(rev, path):
+              return git(["show", f"{rev}:{path}"])
+
+          # Scan every Python file on dev. This is informational and verifies
+          # that the branch-wide search sees the complete TODO population.
+          all_py_files = [
+              line for line in git(["ls-files", "*.py"]).splitlines() if line.endswith(".py")
+          ]
+          all_todo_count = 0
+          for py_path in all_py_files:
+              try:
+                  all_todo_count += len(extract_todos((ROOT / py_path).read_text(encoding="utf-8", errors="replace")))
+              except OSError:
+                  pass
+          print(f"Scanned {len(all_py_files)} .py files on dev; found {all_todo_count} TODO comment markers.")
+
+          readme_text = README.read_text(encoding="utf-8")
+          readme_lines = readme_text.splitlines(keepends=True)
+          title_index = next(
+              i for i, line in enumerate(readme_lines) if line.strip() == SECTION_TITLE
+          )
+          next_section_index = next(
+              (
+                  i
+                  for i in range(title_index + 1, len(readme_lines))
+                  if readme_lines[i].startswith("## ")
+              ),
+              len(readme_lines),
+          )
+          section_body = "".join(readme_lines[title_index + 1:next_section_index])
+
+          entries = []
+          unknown_lines = []
+          for raw_line in section_body.splitlines():
+              if not raw_line.strip():
+                  continue
+              match = ENTRY_RE.match(raw_line.strip())
+              if match:
+                  entries.append(
+                      {
+                          "path": match.group("path"),
+                          "line": int(match.group("line")),
+                          "text": match.group("text"),
+                      }
+                  )
+              else:
+                  unknown_lines.append(raw_line)
+          if unknown_lines:
+              print("Unparseable non-empty TODO section lines:", file=sys.stderr)
+              for line in unknown_lines:
+                  print(line, file=sys.stderr)
+              raise SystemExit("Refusing to rewrite an unexpected TODO section format.")
+
+          print(f"Loaded {len(entries)} existing README TODO entries.")
+
+          changed_py_files = [
+              path
+              for path in git(["diff", "--name-only", "origin/main...origin/dev", "--", "*.py"]).splitlines()
+              if path.endswith(".py")
+          ]
+          print("Python files changed from main to dev:", changed_py_files)
+
+          def find_exact(path, line, text):
+              for index, entry in enumerate(entries):
+                  if entry["path"] == path and entry["line"] == line and entry["text"] == text:
+                      return index
+              return None
+
+          def find_by_text(path, text):
+              for index, entry in enumerate(entries):
+                  if entry["path"] == path and entry["text"] == text:
+                      return index
+              return None
+
+          def remove_entry(path, line, text):
+              index = find_exact(path, line, text)
+              if index is None:
+                  index = find_by_text(path, text)
+              if index is None:
+                  print(f"WARNING: README entry not found for removed TODO: {path}:{line} {text}")
+                  return
+              removed = entries.pop(index)
+              print(f"Removed README entry: {removed['path']}:{removed['line']} - {removed['text']}")
+
+          def update_entry(path, old_line, new_line, text):
+              index = find_exact(path, old_line, text)
+              if index is None:
+                  index = find_by_text(path, text)
+              if index is None:
+                  print(f"WARNING: README entry not found for moved TODO; adding it: {path}:{new_line} {text}")
+                  entries.append({"path": path, "line": new_line, "text": text})
+                  return
+              old = entries[index]
+              if old["line"] != new_line:
+                  print(f"Updated line: {path}:{old['line']} -> {new_line} - {text}")
+              old["line"] = new_line
+
+          def add_entry(path, line, text):
+              index = find_by_text(path, text)
+              if index is not None:
+                  old = entries[index]
+                  if old["line"] != line:
+                      print(f"Updated line for inserted TODO: {path}:{old['line']} -> {line} - {text}")
+                  old["line"] = line
+                  return
+              entries.append({"path": path, "line": line, "text": text})
+              print(f"Added README entry: {path}:{line} - {text}")
+
+          for py_path in changed_py_files:
+              try:
+                  old_records = extract_todos(git_show("origin/main", py_path))
+              except subprocess.CalledProcessError:
+                  old_records = []
+              try:
+                  new_records = extract_todos(git_show("origin/dev", py_path))
+              except subprocess.CalledProcessError:
+                  new_records = []
+
+              old_messages = [record["text"] for record in old_records]
+              new_messages = [record["text"] for record in new_records]
+              matcher = difflib.SequenceMatcher(None, old_messages, new_messages, autojunk=False)
+
+              for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+                  if tag == "equal":
+                      for old_offset, new_offset in zip(range(old_start, old_end), range(new_start, new_end)):
+                          old_record = old_records[old_offset]
+                          new_record = new_records[new_offset]
+                          update_entry(
+                              py_path,
+                              old_record["line"],
+                              new_record["line"],
+                              old_record["text"],
+                          )
+                  elif tag == "delete":
+                      for old_record in old_records[old_start:old_end]:
+                          remove_entry(py_path, old_record["line"], old_record["text"])
+                  elif tag == "insert":
+                      for new_record in new_records[new_start:new_end]:
+                          add_entry(py_path, new_record["line"], new_record["text"])
+                  elif tag == "replace":
+                      for old_record in old_records[old_start:old_end]:
+                          remove_entry(py_path, old_record["line"], old_record["text"])
+                      for new_record in new_records[new_start:new_end]:
+                          add_entry(py_path, new_record["line"], new_record["text"])
+
+          entries.sort(key=lambda entry: (entry["path"], entry["line"]))
+          rendered_entries = "\n".join(
+              f"- [ ] **{entry['path']}:{entry['line']}** - {entry['text']}" for entry in entries
+          )
+          new_section = f"{SECTION_TITLE}\n\n{rendered_entries}\n\n"
+          new_readme_text = (
+              "".join(readme_lines[:title_index])
+              + new_section
+              + "".join(readme_lines[next_section_index:])
+          )
+
+          if new_readme_text == readme_text:
+              print("README TODO section is already synchronized.")
+              raise SystemExit(0)
+
+          diff = "".join(
+              difflib.unified_diff(
+                  readme_text.splitlines(keepends=True),
+                  new_readme_text.splitlines(keepends=True),
+                  fromfile="README.md (current)",
+                  tofile="README.md (planned)",
+              )
+          )
+          print("Planned README diff:")
+          print(diff)
+
+          if os.environ.get("DRY_RUN", "true").lower() == "true":
+              print("DRY RUN: README was not modified.")
+              raise SystemExit(0)
+
+          README.write_text(new_readme_text, encoding="utf-8")
+          git(["add", "README.md"])
+          cached_diff = git(["diff", "--cached", "--quiet"], check=False)
+          if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=ROOT).returncode == 0:
+              print("No staged README changes after writing.")
+              raise SystemExit(0)
+
+          git(["config", "user.name", "github-actions[bot]"])
+          git(["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
+          git(["commit", "-m", "docs: synchronize README TODO list with dev implementation"])
+          git(["push", "origin", "HEAD:dev"])
+          print("README TODO list updated and pushed to dev.")
+          PY
+
+      - name: Delete temporary branch
+        if: ${{ inputs.cleanup_branch == true && always() }}
+        run: |
+          curl -sS -X DELETE \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/git/refs/heads/${{ github.ref_name }}" || true
